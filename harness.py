@@ -12,33 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pi coding agent harness (`@earendil-works/pi-coding-agent`).
+"""Upgraded Pi coding agent harness (`@earendil-works/pi-coding-agent`).
 
-Runs one headless Pi session per task. Pi runs in the serve container while the
-task's files live in the task container. `task-tools.ts` replaces Pi's built-in
-`read`, `write`, `edit`, and `bash` tools with versions that operate on the task
-container through `taskbridge.Relay`, and the task's MCP servers are proxied
-through the same relay. Pi's agent loop handles model calls, tool execution,
-retries, and conversation compaction, returning its last response as the final
-message.
-
-The model is configured from the environment variables set by the evaluator in
-`models.json` for each task. Claude and Gemini models use their native APIs
-under Pi's built-in provider names (`anthropic` and `google`) so Pi's catalog
-supplies their limits, thinking support, and image input capabilities. Any other
-model uses the OpenAI-compatible `MODEL_BASE_URL` and `MODEL_API_KEY` under a
-custom `model` provider with `UNKNOWN_MODEL` limits.
+Adds:
+- A structured physical-engineering workflow prompt (inventory -> plan ->
+  compute with Python -> unit/code checks -> deliverable verification).
+- Env-configurable ablation knobs (thinking level, context/max tokens, stop buffer).
+- Per-task structured telemetry summary (`pi_summary: {...}`) for failure
+  analysis and score-vs-cost tracking.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -46,38 +40,60 @@ import taskbridge
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
-# pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
-# stop pi this long before the deadline (less on short tasks) so its answer
-# arrives
-STOP_BEFORE_SEC = 90
+
+# Ablation knobs (override via env vars for A/B experiments)
+# Valid thinking levels: off, minimal, low, medium, high, xhigh, max
+THINKING = os.environ.get("HARNESS_THINKING", "max")
+# Stop pi this long before the deadline so its final answer arrives cleanly.
+STOP_BEFORE_SEC = int(os.environ.get("HARNESS_STOP_BEFORE_SEC", "90"))
 CATALOG_TIMEOUT_SEC = 30
-# Request features the Google Cloud route for Claude refuses. pi leaves them
-# out, and the Anthropic API works without them too.
+
+# Request features the Google Cloud route for Claude refuses.
 COMPAT = {
     "supportsStrictTools": False,
     "supportsMidConvoEffort": False,
     "supportsMidConvoSystemMessages": False,
     "supportsMidConvoToolChanges": False,
 }
-# A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
+
+# Fallback limits for models not listed in Pi's built-in catalog.
+UNKNOWN_MODEL = {
+    "input": ["text", "image"],
+    "contextWindow": int(os.environ.get("HARNESS_CONTEXT_WINDOW", "128000")),
+    "maxTokens": int(os.environ.get("HARNESS_MAX_TOKENS", "16384")),
+}
+
 NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    "You are an autonomous physical-engineering agent working in a Linux"
+    " container (working directory: {workdir}) with NO internet access.\n"
+    "Follow this workflow strictly:\n"
+    "1. INVENTORY: First list all files in {workdir} and read the entire task"
+    " instruction carefully, noting every required deliverable path, filename,"
+    " format, and engineering code/constraint.\n"
+    "2. READ SOURCES: Inspect every referenced spreadsheet, CSV, CAD/IFC,"
+    " drawing note, or specification before making design choices. For PDF"
+    " files, NEVER call `read` on the whole PDF—instead use `bash`/Python"
+    " (`pdftotext`, `pypdf`, or `pdfplumber`) to check page count and extract"
+    " only the table of contents and relevant sections. Do not guess values or"
+    " cite code clauses without reading them from the files.\n"
+    "3. COMPUTE IN CODE: Never perform multi-step engineering math, unit"
+    " conversions, sizing, or cost studies mentally. Write and execute Python"
+    " scripts (printing intermediate assumptions, units, and checks).\n"
+    "4. SANITY & UNIT CHECK: Explicitly verify dimensional consistency (SI vs"
+    " Imperial), boundary conditions, safety factors, and code limits. Check"
+    " for clashes, missing rows/sheets, NaN/null values, and rounding errors.\n"
+    "5. VERIFY DELIVERABLES: Before finishing, run a bash check confirming"
+    " every requested output file exists at the exact required path, is"
+    " non-empty, opens cleanly in Python/its parser, and matches the prompt's"
+    " required schema and format.\n"
+    "6. FINISH: Reply with a concise summary listing each deliverable path and"
+    " key verified numeric results. Do not stop early if any requirement or"
+    " verification step is incomplete."
 )
 
 
 def provider() -> tuple[str, dict[str, Any]]:
-  """Returns the Pi provider name and its `models.json` entry.
-
-  Returns:
-    A tuple of `(provider_name, provider_config)`.
-  """
+  """Returns the Pi provider name and its `models.json` entry."""
   if os.environ.get("ANTHROPIC_BASE_URL"):
     return "anthropic", {
         "baseUrl": os.environ["ANTHROPIC_BASE_URL"],
@@ -99,19 +115,7 @@ def provider() -> tuple[str, dict[str, Any]]:
 
 
 def in_catalog(name: str, model: str, env: dict[str, str]) -> bool:
-  """Checks whether Pi's built-in model catalog recognizes `model`.
-
-  If the probe hangs beyond `CATALOG_TIMEOUT_SEC` or fails, returns `False` so
-  the model is configured explicitly with `UNKNOWN_MODEL` limits.
-
-  Args:
-    name: Provider name (`anthropic`, `google`, or `model`).
-    model: Model identifier string.
-    env: Subprocess environment variables for the Pi CLI probe.
-
-  Returns:
-    `True` if `(name, model)` appears in `pi --list-models`, else `False`.
-  """
+  """Checks whether Pi's built-in model catalog recognizes `model`."""
   try:
     out = subprocess.run(
         [PI, "--offline", "--list-models", model],
@@ -132,17 +136,7 @@ def configure(
     session: taskbridge.Session,
     env: dict[str, str],
 ) -> tuple[str, str]:
-  """Writes Pi's model, settings, and MCP configuration files for a task.
-
-  Args:
-    agent_dir: Directory where Pi reads its configuration files.
-    relay: Local HTTP relay for the task container and its MCP servers.
-    session: Active task session.
-    env: Environment dictionary passed to Pi subprocesses.
-
-  Returns:
-    A tuple of `(provider_name, model_name)`.
-  """
+  """Writes Pi's model, settings, and MCP configuration files for a task."""
   model = os.environ["MODEL_NAME"]
   name, config = provider()
   models = agent_dir / "models.json"
@@ -167,17 +161,23 @@ def configure(
 
 
 class Run:
-  """Tracks JSON stream events from a single Pi subprocess run."""
+  """Tracks JSON stream events and telemetry from a single Pi subprocess run."""
 
   def __init__(self, session: taskbridge.Session, model: str):
-    self.session, self.model, self.replies = session, model, 0
+    self.session = session
+    self.model = model
+    self.replies = 0
+    self.tool_counts: Counter[str] = Counter()
+    self.model_errors = 0
+    self.retries = 0
+    self.compactions = 0
+    self.input_tokens = 0
+    self.output_tokens = 0
+    self.cache_read_tokens = 0
+    self.started_at = time.monotonic()
 
   async def on_event(self, event: dict[str, Any]) -> None:
-    """Processes a parsed JSON event from Pi, updating final message and usage.
-
-    Args:
-      event: Decoded JSON event dictionary from Pi's stdout stream.
-    """
+    """Processes a parsed JSON event from Pi, updating final message and usage."""
     kind, message = event.get("type"), event.get("message") or {}
     if kind == "message_end" and message.get("role") == "assistant":
       self.replies += 1
@@ -189,32 +189,39 @@ class Run:
       if text.strip():
         self.session.final_message = text.strip()
       if message.get("stopReason") == "error":
+        self.model_errors += 1
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
         )
       # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
+      inp = u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0)
+      out = u.get("output", 0)
+      cache_read = u.get("cacheRead", 0)
+      self.input_tokens += inp
+      self.output_tokens += out
+      self.cache_read_tokens += cache_read
       await self.session.usage(
           self.model,
-          input_tokens=u.get("input", 0)
-          + u.get("cacheRead", 0)
-          + u.get("cacheWrite", 0),
-          output_tokens=u.get("output", 0),
-          cache_read_tokens=u.get("cacheRead", 0),
+          input_tokens=inp,
+          output_tokens=out,
+          cache_read_tokens=cache_read,
       )
     elif kind == "tool_execution_start":
+      tool_name = str(event.get("toolName") or "unknown")
+      self.tool_counts[tool_name] += 1
       await self.session.log(
-          f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
+          f"pi: {tool_name} {json.dumps(event.get('args'))[:300]}"
       )
-    elif kind in ("auto_retry_start", "compaction_start"):
+    elif kind == "auto_retry_start":
+      self.retries += 1
+      await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
+    elif kind == "compaction_start":
+      self.compactions += 1
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
 
   async def on_line(self, line: bytes) -> None:
-    """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`.
-
-    Args:
-      line: Raw line bytes emitted by Pi.
-    """
+    """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`."""
     try:
       event = json.loads(line)
     except ValueError:
@@ -222,23 +229,27 @@ class Run:
     if isinstance(event, dict):
       await self.on_event(event)
 
+  def summary(self, exit_code: int | None) -> dict[str, Any]:
+    """Returns a compact JSON-serializable summary of this task run."""
+    return {
+        "model": self.model,
+        "thinking": THINKING,
+        "exit_code": exit_code,
+        "elapsed_sec": round(time.monotonic() - self.started_at, 2),
+        "replies": self.replies,
+        "tool_calls": sum(self.tool_counts.values()),
+        "tools": dict(self.tool_counts),
+        "model_errors": self.model_errors,
+        "retries": self.retries,
+        "compactions": self.compactions,
+        "input_tokens": self.input_tokens,
+        "output_tokens": self.output_tokens,
+        "cache_read_tokens": self.cache_read_tokens,
+    }
+
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs Pi on a single task and returns the final response.
-
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
-
-  Args:
-    session: Active task session.
-
-  Returns:
-    The final message produced by Pi.
-
-  Raises:
-    RuntimeError: If Pi exits before the model produces any assistant reply.
-  """
+  """Runs Pi on a single task and returns the final response."""
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
@@ -294,6 +305,9 @@ async def solve(session: taskbridge.Session) -> str:
           stdin=session.instruction.encode(),
           stop_before_sec=STOP_BEFORE_SEC,
           log_prefix="pi: ",
+      )
+      await session.log(
+          f"pi_summary: {json.dumps(run.summary(done.code), ensure_ascii=False)}"
       )
   if not run.replies:
     raise RuntimeError(
